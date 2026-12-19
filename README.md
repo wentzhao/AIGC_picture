@@ -86,19 +86,25 @@
 | **ResNet-50** | 残差连接 + 标准卷积 | 23,510,081 | 90.0 MiB | ImageNet 预训练全参微调 |
 | **ConvNeXt-Tiny** | 大核深度可分离卷积 + LayerNorm | 27,820,897 | 106.2 MiB | ImageNet V1 预训练全参微调 |
 
-两者均将分类头末层替换为单 logit 二分类输出，并复用同一套训练、验证与评估骨架。两套网络结构对比及基础模块设计如图 2 所示，整体四阶段实验流程如图 3 所示：
+两者均将分类头末层替换为单 logit 二分类输出，并复用同一套训练、验证与评估骨架。两套网络的详细结构如图 2 和图 3 所示，整体四阶段实验流程如图 4 所示：
 
 <div align="center">
-  <img src="reports/assets/fig0_model_arch.png" alt="端到端 CNN 伪造图像检测网络结构对比" width="98%">
+  <img src="reports/assets/fig_arch_resnet50.png" alt="ResNet-50 网络结构图" width="98%">
   <br>
-  <sub><b>图 2</b>　ResNet-50 与 ConvNeXt-Tiny 网络结构、特征图尺寸及基础模块对比</sub>
+  <sub><b>图 2</b>　ResNet-50 端到端检测网络架构与 Bottleneck 残差模块</sub>
+</div>
+
+<div align="center">
+  <img src="reports/assets/fig_arch_convnext_tiny.png" alt="ConvNeXt-Tiny 网络结构图" width="98%">
+  <br>
+  <sub><b>图 3</b>　ConvNeXt-Tiny 端到端检测网络架构与 ConvNeXt 模块</sub>
 </div>
 
 
 <div align="center">
   <img src="reports/assets/fig1_pipeline.png" alt="四阶段递进实验流程图" width="96%">
   <br>
-  <sub><b>图 3</b>　四阶段递进实验流程图</sub>
+  <sub><b>图 4</b>　四阶段递进实验流程图</sub>
 </div>
 
 ### 2.3 图像预处理、增强与训练配置
@@ -140,7 +146,7 @@
 <div align="center">
   <img src="reports/assets/fig2_stage123_metrics.png" alt="阶段一至阶段三核心指标对比" width="90%">
   <br>
-  <sub><b>图 4</b>　阶段一至阶段三核心指标对比（Macro AP、Recall 与 FPR）</sub>
+  <sub><b>图 5</b>　阶段一至阶段三核心指标对比（Macro AP、Recall 与 FPR）</sub>
 </div>
 
 ### 3.3 阶段三：混合数据训练改善
@@ -168,7 +174,7 @@
 <div align="center">
   <img src="reports/assets/fig3_key_domains_ap.png" alt="重点现代生成域 AP 对比" width="84%">
   <br>
-  <sub><b>图 5</b>　重点现代生成域 AP 对比（仅 ProGAN vs 混合数据训练）</sub>
+  <sub><b>图 6</b>　重点现代生成域 AP 对比（仅 ProGAN vs 混合数据训练）</sub>
 </div>
 
 <br>
@@ -176,7 +182,7 @@
 <div align="center">
   <img src="reports/assets/fig5_confusion_matrices.png" alt="ConvNeXt-Tiny 混合训练测试集混淆矩阵" width="84%">
   <br>
-  <sub><b>图 6</b>　ConvNeXt-Tiny 混合训练模型测试集混淆矩阵</sub>
+  <sub><b>图 7</b>　ConvNeXt-Tiny 混合训练模型测试集混淆矩阵</sub>
 </div>
 
 ### 3.4 阶段四：留出未见生成域验证
@@ -192,7 +198,7 @@
 <div align="center">
   <img src="reports/assets/fig4_training_curves.png" alt="混合训练与留出实验训练曲线" width="94%">
   <br>
-  <sub><b>图 7</b>　混合训练与留出实验的训练/验证损失及验证 AP 曲线</sub>
+  <sub><b>图 8</b>　混合训练与留出实验的训练/验证损失及验证 AP 曲线</sub>
 </div>
 
 #### 分组对比结果
@@ -222,7 +228,7 @@
 <div align="center">
   <img src="reports/assets/fig6_unseen_comparison.png" alt="留出 3 个现代域对比" width="94%">
   <br>
-  <sub><b>图 8</b>　留出 3 个现代域在已见与真·未见条件下的 AP 和准确率对比</sub>
+  <sub><b>图 9</b>　留出 3 个现代域在已见与真·未见条件下的 AP 和准确率对比</sub>
 </div>
 
 拆解分析可见：
