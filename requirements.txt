@@ -1,0 +1,10 @@
+scipy==1.15.3
+scikit-learn==1.7.2
+tqdm==4.70.1
+ftfy==6.3.1
+regex==2026.9.29
+joblib==1.6.0
+threadpoolctl==3.8.0
+colorama==0.4.6
+wcwidth==0.9.6
+cloudpickle==3.1.3

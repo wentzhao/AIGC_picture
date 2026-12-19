@@ -1,95 +1,38 @@
 import argparse
 import json
 import math
+import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
-import torch
-from torchvision import transforms
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("MKL_NUM_THREADS", "4")
 
-from community_forensics import FUSION_NAME, community_batches, mean_logit_score
-from detection_data import PREDICTION_FIELDS, new_output_dir, read_manifest, write_csv, write_json
-from detection_metrics import (
+from scripts.detection_data import PREDICTION_FIELDS, new_output_dir, read_manifest, write_csv, write_json
+from scripts.detection_metrics import (
     compare_predictions, diagnostic_changes, prediction_row, read_predictions, select_threshold, summarize,
 )
-from detection_model import (
-    FEATURE_SIZE, feature_batches, head_scores, image_batches, load_project_head, load_weights,
-    open_backbone, reencode_image, select_device, source_module,
+from models.clip_local.detection_model import (
+    BACKBONE_PATH, MIXED_CHECKPOINT, feature_batches, head_scores, load_project_head,
+    open_backbone, reencode_image, select_device,
 )
 
 
 def clip_batches(args, paths, device, transform):
-    project = args.method == "project"
-    local_patches = False
-    image_view = "native"
-    forensic = None
-    if project:
-        head, threshold, architecture = load_project_head(args.checkpoint)
-        local_patches = architecture == "clip-local"
-        image_view = head.image_view
-        if head.community_fusion:
-            if head.community_fusion != FUSION_NAME:
-                raise ValueError(f"Unknown project fusion: {head.community_fusion}")
-            if not getattr(args, "community_weights", None):
-                raise ValueError("This project checkpoint requires --community-weights")
-            forensic = community_batches(args.community_weights, paths, device, transform, args.batch_size)
-        if local_patches:
-            head.to(device)
-    else:
-        head = torch.nn.Linear(FEATURE_SIZE, 1).eval()
-        head.load_state_dict(load_weights(args.checkpoint), strict=True)
-        head.to(device)
-        threshold = 0.5
-    backbone = open_backbone(args.clip_source, args.backbone, device, author_precision=not project)
+    head, threshold, architecture = load_project_head(args.checkpoint)
+    head.to(device)
+    backbone = open_backbone(args.backbone, device)
     for offset, entries, features, seconds in feature_batches(
-            backbone, paths, device, args.batch_size, image_transform=transform, local_patches=local_patches,
-            image_view=image_view):
+            backbone, paths, device, args.batch_size, image_transform=transform, local_patches=architecture == "clip-local",
+            image_view=head.image_view):
         start = perf_counter()
         scores = head_scores(head, features) if features is not None else []
         score_seconds = (perf_counter() - start) / len(scores) if scores else 0.0
-        if forensic is not None:
-            _, other_entries, other_scores, _, other_seconds = next(forensic)
-            entries, scores = combine_detector_batches(entries, scores, other_entries, other_scores)
-            score_seconds += other_seconds
         yield offset, entries, scores, threshold, seconds + score_seconds
-
-
-def combine_detector_batches(entries, scores, other_entries, other_scores):
-    project_scores = iter(scores)
-    forensic_scores = iter(other_scores)
-    merged_entries = []
-    merged_scores = []
-    for (pixels, read_time, error), (_, other_time, other_error) in zip(entries, other_entries, strict=True):
-        project_score = None if error else next(project_scores)
-        forensic_score = None if other_error else next(forensic_scores)
-        if not (error or other_error):
-            if math.isfinite(project_score) and math.isfinite(forensic_score):
-                merged_scores.append(mean_logit_score(project_score, forensic_score))
-            else:
-                error = "A fusion branch returned a non-finite score"
-        merged_entries.append((pixels, read_time + other_time, error or other_error))
-    return merged_entries, merged_scores
-
-
-def cnn_batches(args, paths, device, transform):
-    resnet50 = source_module(args.cnn_source, "networks.resnet").resnet50
-    model = resnet50(num_classes=1)
-    checkpoint = load_weights(args.checkpoint)
-    if not isinstance(checkpoint, dict) or "model" not in checkpoint:
-        raise ValueError(f"Expected a CNNDetection checkpoint containing model weights: {args.checkpoint}")
-    model.load_state_dict(checkpoint["model"], strict=True)
-    model.to(device).eval()
-    # Author CNNDetection inference preserves the input shape, so arbitrary sizes cannot be stacked.
-    normalize = transforms.Compose([
-        transforms.ToTensor(), transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-    ])
-    for offset, entries in image_batches(paths, lambda image, path: normalize(transform(image, path)), batch_size=1):
-        pixels, _, error = entries[0]
-        start = perf_counter()
-        with torch.no_grad():
-            scores = [model(pixels.unsqueeze(0).to(device)).sigmoid().item()] if not error else []
-        yield offset, entries, scores, 0.5, perf_counter() - start
 
 
 def collect_predictions(args, rows, paths, device):
@@ -99,12 +42,8 @@ def collect_predictions(args, rows, paths, device):
         return image
 
     checkpoint = args.checkpoint.resolve()
-    method = args.method_version or f"{args.method}:{checkpoint.parent.name}/{checkpoint.name}"
-    if args.method == "community-forensics":
-        batches = community_batches(args.checkpoint, paths, device, transform, args.batch_size)
-    else:
-        classifier = cnn_batches if args.method == "cnn-detection" else clip_batches
-        batches = classifier(args, paths, device, transform)
+    method = f"project:{checkpoint.parent.name}/{checkpoint.name}"
+    batches = clip_batches(args, paths, device, transform)
     predictions = []
     for offset, entries, scores, threshold, scoring_seconds in batches:
         next_score = iter(scores)
@@ -117,7 +56,7 @@ def collect_predictions(args, rows, paths, device):
                 predictions.append(prediction_row(row, method, None, threshold, None, seconds + scoring_seconds,
                                                   "Detector returned a non-finite score"))
                 continue
-            generated = score >= threshold if args.method == "project" else score > threshold
+            generated = score >= threshold
             predictions.append(prediction_row(row, method, score, threshold, int(generated), seconds + scoring_seconds))
     return predictions
 
@@ -134,23 +73,18 @@ def apply_working_threshold(predictions, threshold):
     return updated
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Evaluate a detector on a CSV manifest or classify one image.")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--manifest", type=Path)
     inputs.add_argument("--image", type=Path)
     inputs.add_argument("--compare-predictions", nargs="+", type=Path)
-    parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--clip-source", type=Path)
-    parser.add_argument("--cnn-source", type=Path)
-    parser.add_argument("--backbone", type=Path)
-    parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--community-weights", type=Path)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-    parser.add_argument("--method", choices=("project", "unifd", "cnn-detection", "community-forensics"), default="project")
-    parser.add_argument("--method-version")
-    parser.add_argument("--batch-size", default=8, type=int)
-    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--data-root", type=Path, default=PROJECT_ROOT)
+    parser.add_argument("--backbone", type=Path, default=BACKBONE_PATH)
+    parser.add_argument("--checkpoint", type=Path, default=MIXED_CHECKPOINT)
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="Default: CUDA if available, otherwise CPU")
+    parser.add_argument("--batch-size", default=4, type=int)
+    parser.add_argument("--output-dir", type=Path, help="New output directory, default for scoring: runs/test-<timestamp>")
     parser.add_argument("--diagnostic-size", type=int)
     parser.add_argument("--diagnostic-jpeg-quality", type=int, default=90)
     parser.add_argument("--reference-predictions", type=Path, help="Original-image predictions for the diagnostic cohort")
@@ -159,7 +93,7 @@ def main():
     thresholds.add_argument("--working-threshold", type=float, help="Report an already calibrated threshold alongside defaults")
     parser.add_argument("--bootstrap", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.manifest is None and any(value is not None for value in (
             args.calibrate_fpr_limit, args.working_threshold, args.reference_predictions)):
         parser.error("Threshold calibration, working thresholds and diagnostic comparisons require --manifest")
@@ -177,14 +111,6 @@ def main():
         write_json(output / "comparison.json", result)
         print(f"Comparison: {output / 'comparison.json'}")
         return
-    if args.checkpoint is None:
-        parser.error("--manifest and --image require --checkpoint")
-    if args.manifest and (args.data_root is None or args.output_dir is None):
-        parser.error("--manifest requires --data-root and --output-dir")
-    if args.method == "cnn-detection" and args.cnn_source is None:
-        parser.error("--method cnn-detection requires --cnn-source")
-    if args.method in ("project", "unifd") and (args.clip_source is None or args.backbone is None):
-        parser.error("CLIP-based detectors require --clip-source and --backbone")
     if args.batch_size < 1 or (args.diagnostic_size is not None and args.diagnostic_size < 1):
         parser.error("Batch size and diagnostic image size must be positive")
     if not 1 <= args.diagnostic_jpeg_quality <= 95:
@@ -205,7 +131,7 @@ def main():
     root = args.data_root.resolve()
     split = "development" if args.calibrate_fpr_limit is not None else None
     rows = read_manifest(args.manifest, root, split)
-    output = new_output_dir(args.output_dir)
+    output = new_output_dir(args.output_dir or PROJECT_ROOT / "runs" / datetime.now().strftime("test-%Y%m%d-%H%M%S-%f"))
     start = perf_counter()
     predictions = collect_predictions(args, rows, [root / row["path"] for row in rows], device)
     elapsed = perf_counter() - start
@@ -235,6 +161,7 @@ def main():
         if diagnostics is not None:
             original = {row["sample_id"]: row for row in apply_working_threshold(reference.values(), threshold)}
             diagnostics["working_threshold"] = diagnostic_changes(original, working_predictions)
+    summary = summarize(predictions)
     write_json(output / "metrics.json", {
         "command": [sys.executable, *sys.argv], "cwd": str(Path.cwd()), "device": str(device),
         "manifest": str(args.manifest.resolve()), "checkpoint": str(args.checkpoint.resolve()),
@@ -242,16 +169,22 @@ def main():
         "diagnostic": {"size": args.diagnostic_size, "jpeg_quality": args.diagnostic_jpeg_quality}
         if args.diagnostic_size else None,
         "diagnostic_changes": diagnostics, "working_threshold": working,
-        **summarize(predictions),
+        **summary,
     })
     errors = sum(row["status"] != "ok" for row in predictions)
     print(f"Scored {len(predictions) - errors}/{len(predictions)} images. Results: {output}")
     if errors == len(predictions):
         raise ValueError("All image predictions failed; see predictions.csv for error details")
+    overall = summary["overall"]
+    for label, value in (("Accuracy", overall["accuracy"]), ("Recall", overall["recall"]),
+                         ("False positive rate", overall["false_positive_rate"]), ("Macro AP", summary["macro_ap"])):
+        if value is not None:
+            print(f"{label}: {value:.2%}")
 
 
 if __name__ == "__main__":
+    args = sys.argv[1:] or ["--manifest", str(PROJECT_ROOT / "manifests" / "test.csv")]
     try:
-        main()
+        main(args)
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(str(error))

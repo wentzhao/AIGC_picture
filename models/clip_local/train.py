@@ -1,10 +1,18 @@
 import argparse
+import os
 import platform
+import subprocess
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
-from random import Random
 from time import perf_counter
+
+MODEL_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = MODEL_DIR.parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("MKL_NUM_THREADS", "4")
 
 import numpy as np
 import PIL
@@ -13,30 +21,20 @@ import torch
 import torchvision
 from PIL import Image
 
-from detection_data import (
+from scripts.detection_data import (
     MANIFEST_FIELDS, PREDICTION_FIELDS, check_splits, new_output_dir, read_manifest, write_csv, write_json,
 )
-from detection_metrics import prediction_row, select_threshold, summarize
-from detection_model import (
-    ARCHITECTURES, BACKBONE_NAME, CLIP_PREPROCESS, IMAGE_VIEWS, LABELS, LOCAL_PREPROCESS, encode_jpeg, feature_batches,
-    head_scores, open_backbone, project_head, select_device,
+from scripts.detection_images import AUGMENTATION, augment_image
+from scripts.detection_metrics import prediction_row, select_threshold, summarize
+from models.clip_local.detection_model import (
+    BACKBONE_NAME, BACKBONE_PATH, CLIP_PREPROCESS, LABELS, LOCAL_PREPROCESS,
+    feature_batches, head_scores, open_backbone, project_head, select_device,
 )
-
-
-AUGMENTATION = {"scale_factors": [0.65, 0.8, 1.0, 1.2], "jpeg_qualities": [None, 70, 85, 95],
-                "resize_filter": "Lanczos", "jpeg_subsampling": "4:4:4", "applications_per_image": 1,
-                "seed_scope": "relative_image_path"}
 
 
 def training_transform(seed, data_root):
     def transform(image, path):
-        rng = Random(f"{seed}:{path.relative_to(data_root).as_posix()}")
-        scale = rng.choice(AUGMENTATION["scale_factors"])
-        quality = rng.choice(AUGMENTATION["jpeg_qualities"])
-        if scale != 1.0:
-            size = tuple(max(1, round(length * scale)) for length in image.size)
-            image = image.resize(size, Image.Resampling.LANCZOS)
-        return encode_jpeg(image, quality) if quality is not None else image
+        return augment_image(image, path.relative_to(data_root), seed)
 
     return transform
 
@@ -48,11 +46,10 @@ def extract(name, rows, root, backbone, device, args):
     start = perf_counter()
     inputs = None
     times = []
-    transform = training_transform(args.seed, root) if name == "train" and args.augment else None
-    local_patches = args.architecture == "clip-local"
+    transform = training_transform(args.seed, root) if name == "train" else None
     for offset, entries, batch, batch_seconds in feature_batches(
-            backbone, paths, device, args.batch_size, image_transform=transform, local_patches=local_patches,
-            image_view=getattr(args, "image_view", "native")):
+            backbone, paths, device, args.batch_size, image_transform=transform, local_patches=True,
+            image_view=args.image_view):
         for _, seconds, error in entries:
             if error:
                 raise ValueError(f"{name} image failed; correct the manifest before training: {error}")
@@ -78,7 +75,7 @@ def extract(name, rows, root, backbone, device, args):
 def fit_head(inputs, rows, args, device):
     torch.manual_seed(args.seed)
     random_order = torch.Generator().manual_seed(args.seed)
-    head = project_head(args.architecture, getattr(args, "image_view", "native")).to(device)
+    head = project_head(args.architecture, args.image_view).to(device)
     initial = {name: param.detach().clone() for name, param in head.named_parameters()}
     optimizer = torch.optim.Adam(head.parameters(), lr=0.001)
     target = torch.tensor([row["label"] for row in rows], dtype=torch.float32)
@@ -86,7 +83,7 @@ def fit_head(inputs, rows, args, device):
     losses = []
     steps = 0
     batches_per_epoch = (len(rows) + args.head_batch_size - 1) // args.head_batch_size
-    step_limit = args.steps or args.epochs * batches_per_epoch
+    step_limit = args.epochs * batches_per_epoch
     while steps < step_limit:
         total_loss = 0.0
         draws = 0
@@ -109,11 +106,8 @@ def fit_head(inputs, rows, args, device):
     updated_weights = {
         name for name, param in head.named_parameters() if name.endswith("weight") and not torch.equal(initial[name], param)
     }
-    if args.architecture == "clip-local":
-        if "classifier.weight" not in updated_weights or not any(name.startswith("local.") for name in updated_weights):
-            raise ValueError("Optimizer did not update the classifier and local feature weights")
-    elif "weight" not in updated_weights:
-        raise ValueError("Optimizer did not update the classifier weights")
+    if "classifier.weight" not in updated_weights or not any(name.startswith("local.") for name in updated_weights):
+        raise ValueError("Optimizer did not update the classifier and local feature weights")
     if not all(torch.isfinite(param).all().item() for param in head.parameters()):
         raise ValueError("Classifier optimizer produced non-finite parameters")
     return head.eval(), losses, uses.tolist(), steps
@@ -162,87 +156,110 @@ def start_run(args, root, splits, device):
     }
     write_json(run / "run.json", {
         "cwd": str(Path.cwd()), "command": [sys.executable, *sys.argv], "environment": environment,
-        "data_root": str(root), "clip_source": str(args.clip_source.resolve()),
+        "data_root": str(root),
         "backbone_path": str(args.backbone.resolve()), "seed": args.seed, "device": str(device),
         "feature_batch_size": args.batch_size, "head_batch_size": args.head_batch_size,
-        "epochs": args.epochs if args.steps is None else None, "requested_optimizer_steps": args.steps,
-        "architecture": args.architecture, "image_view": getattr(args, "image_view", "native"),
-        "augmentation": AUGMENTATION if args.augment else None,
+        "epochs": args.epochs, "architecture": args.architecture, "image_view": args.image_view,
+        "augmentation": AUGMENTATION,
     })
     return run
 
 
 def finish_run(args, splits, extracted, device, run):
     train_inputs = extracted["train"][0]
-    head_device = device if args.architecture == "clip-local" else torch.device("cpu")
-    if head_device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(head_device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     start = perf_counter()
-    head, losses, uses, steps = fit_head(train_inputs, splits["train"], args, head_device)
+    head, losses, uses, steps = fit_head(train_inputs, splits["train"], args, device)
     head_seconds = perf_counter() - start
-    head_peak = torch.cuda.max_memory_allocated(head_device) / 2**20 if head_device.type == "cuda" else None
-    development_scores = split_scores(head, extracted["development"][0], args.batch_size)
-    threshold = select_threshold(splits["development"], development_scores, args.fpr_limit)
-    summaries = {}
-    for name in ("validation", "development"):
-        inputs, times, _ = extracted[name]
-        scores = development_scores if name == "development" else split_scores(head, inputs, args.batch_size)
-        rows = [
-            prediction_row(row, f"project-{args.architecture}", score, threshold, int(score >= threshold), seconds)
-            for row, score, seconds in zip(splits[name], scores, times)
-        ]
-        write_csv(run / f"{name}_predictions.csv", PREDICTION_FIELDS, rows)
-        summaries[name] = summarize(rows)
+    head_peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else None
+    validation = splits["validation"]
+    inputs, times, _ = extracted["validation"]
+    scores = split_scores(head, inputs, args.batch_size)
+    threshold = select_threshold(validation, scores, args.fpr_limit)
+    predictions = [
+        prediction_row(row, f"project-{args.architecture}", score, threshold, int(score >= threshold), seconds)
+        for row, score, seconds in zip(validation, scores, times)
+    ]
+    write_csv(run / "validation_predictions.csv", PREDICTION_FIELDS, predictions)
 
     write_json(run / "training.json", {
-        "threshold": threshold, "fpr_limit": args.fpr_limit, "losses": losses, "head_seconds": head_seconds,
-        "head_device": str(head_device), "head_peak_allocated_mib": head_peak, "optimizer_steps": steps,
+        "threshold": threshold, "calibration_split": "validation", "fpr_limit": args.fpr_limit,
+        "losses": losses, "head_seconds": head_seconds,
+        "head_device": str(device), "head_peak_allocated_mib": head_peak, "optimizer_steps": steps,
         "training_counts": training_counts(splits["train"], uses),
-        "extraction": {name: parts[2] for name, parts in extracted.items()}, **summaries,
+        "extraction": {name: parts[2] for name, parts in extracted.items()}, "validation": summarize(predictions),
     })
-    pending_checkpoint = run / "model.pt.tmp"
+    pending_checkpoint = run / "mixed.pt.tmp"
     torch.save({
         "backbone": BACKBONE_NAME, "preprocess": CLIP_PREPROCESS, "labels": LABELS,
         "head": head.cpu().state_dict(), "threshold": threshold, "architecture": args.architecture,
         "image_view": head.image_view,
-        "local_preprocess": LOCAL_PREPROCESS if args.architecture == "clip-local" else None,
+        "local_preprocess": LOCAL_PREPROCESS,
     }, pending_checkpoint)
-    pending_checkpoint.replace(run / "model.pt")
-    print(f"Project weights: {run / 'model.pt'}; threshold: {threshold:.8f}")
+    pending_checkpoint.replace(run / "mixed.pt")
+    print(f"Project weights: {run / 'mixed.pt'}; threshold: {threshold:.8f}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Train a project detector with frozen CLIP features.")
-    for name in ("train", "validation", "development", "data-root", "clip-source", "backbone", "run-dir"):
-        parser.add_argument(f"--{name}", required=True, type=Path)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--head-batch-size", type=int, default=256)
-    budget = parser.add_mutually_exclusive_group()
-    budget.add_argument("--epochs", type=int, default=30)
-    budget.add_argument("--steps", type=int, help="Use the same optimizer-step budget across runs")
-    parser.add_argument("--architecture", choices=ARCHITECTURES, default="clip-linear")
-    parser.add_argument("--image-view", choices=IMAGE_VIEWS, default="native")
-    parser.add_argument("--augment", action="store_true", help="Apply seeded JPEG and scale augmentation to training images")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--fpr-limit", type=float, default=0.10)
-    args = parser.parse_args()
-    if min(args.batch_size, args.head_batch_size, args.epochs) < 1 or (args.steps is not None and args.steps < 1):
-        parser.error("Batch sizes, --epochs and --steps must be positive")
-    if not 0 <= args.fpr_limit <= 1:
-        parser.error("--fpr-limit must be between 0 and 1")
-    root = args.data_root.resolve()
-    splits = {name: read_manifest(getattr(args, name), root, name) for name in ("train", "validation", "development")}
+def run_training(args, root, splits):
     device = select_device(args.device)
     run = start_run(args, root, splits, device)
-    backbone = open_backbone(args.clip_source, args.backbone, device)
+    backbone = open_backbone(args.backbone, device)
     extracted = {name: extract(name, rows, root, backbone, device, args) for name, rows in splits.items()}
     del backbone
     finish_run(args, splits, extracted, device, run)
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description="Train and test the mixed-source detector.")
+    parser.add_argument("--split-dir", type=Path, default=PROJECT_ROOT / "manifests",
+                        help="Directory with train, validation and test CSVs, default: project manifests")
+    parser.add_argument("--run-dir", type=Path, help="New output directory, default: runs/mixed-<timestamp>")
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="Default: CUDA if available, otherwise CPU")
+    parser.add_argument("--epochs", type=int, default=10)
+    args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
+
+    root = PROJECT_ROOT
     try:
-        main()
+        splits = {name: read_manifest(args.split_dir / f"{name}.csv", root, name)
+                  for name in ("train", "validation", "test")}
+        check_splits(splits, root)
+        for name, rows in splits.items():
+            if {row["label"] for row in rows} != {0, 1}:
+                raise ValueError(f"{name} requires both labels")
+            paths = [(root / row["path"]).resolve() for row in rows]
+            if len(set(paths)) != len(paths):
+                raise ValueError(f"{name} contains repeated image paths")
+            for image in paths:
+                if not image.is_file():
+                    raise ValueError(f"Invalid {name} image: {image}")
+
+        run = new_output_dir(args.run_dir or root / "runs" / datetime.now().strftime("mixed-%Y%m%d-%H%M%S-%f"))
+        test_manifest = run / "test.csv"
+        write_csv(test_manifest, MANIFEST_FIELDS, splits.pop("test"))
+        args.run_dir = run / "trained"
+        args.backbone = BACKBONE_PATH
+        args.batch_size = 4
+        args.head_batch_size = 64
+        args.architecture = "clip-local"
+        args.image_view = "native-and-fit224"
+        args.seed = 17
+        args.fpr_limit = 0.06
+        run_training(args, root, splits)
+
+        subprocess.run([
+            sys.executable, "-B", "-s", str(MODEL_DIR / "evaluate.py"), "--manifest", str(test_manifest),
+            "--checkpoint", str(args.run_dir / "mixed.pt"), "--output-dir", str(run / "test"),
+            "--batch-size", str(args.batch_size),
+            *(["--device", args.device] if args.device else []),
+        ], check=True)
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Test scoring exited with code {error.returncode}. Training outputs are in {args.run_dir}")
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    main()

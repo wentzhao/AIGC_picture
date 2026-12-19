@@ -1,18 +1,22 @@
 import hashlib
-import importlib
-import sys
-from io import BytesIO
 from pathlib import Path
 from pickle import UnpicklingError
 from time import perf_counter
 
 import torch
-from PIL import Image, ImageOps
+from PIL import Image
 from torchvision import transforms
 from torchvision.transforms.functional import pil_to_tensor
 
+from scripts.detection_images import encode_jpeg, fit_square
+
+from .clip import clip
+
 
 BACKBONE_NAME = "OpenAI CLIP ViT-L/14"
+WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
+BACKBONE_PATH = WEIGHTS_DIR / "ViT-L-14.pt"
+MIXED_CHECKPOINT = WEIGHTS_DIR / "mixed.pt"
 FEATURE_SIZE = 768
 CLIP_PREPROCESS = {
     "color": "RGB",
@@ -68,30 +72,17 @@ def project_head(architecture, image_view="native"):
 
 
 def select_device(value):
+    if value is None:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     device = torch.device(value)
     if device.type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA is unavailable in this PyTorch environment; select --device cpu or use torch_env")
+        raise ValueError("CUDA is unavailable; select --device cpu or check the NVIDIA driver")
     return device
 
 
-def source_module(source, name):
-    source = source.resolve()
-    if not (source / Path(*name.split(".")).with_suffix(".py")).is_file():
-        raise ValueError(f"Missing author source module {name} in {source}")
-    sys.path.insert(0, str(source))
-    try:
-        module = importlib.import_module(name)
-    finally:
-        sys.path.pop(0)
-    if not Path(module.__file__).resolve().is_relative_to(source):
-        raise ValueError(f"Loaded {name} from {module.__file__}, expected source under {source}")
-    return module
-
-
-def open_backbone(clip_source, backbone_path, device, *, author_precision=False):
+def open_backbone(backbone_path, device):
     if not backbone_path.is_file():
         raise ValueError(f"CLIP weight file does not exist: {backbone_path}")
-    clip = source_module(clip_source, "models.clip.clip")
     expected_digest = clip._MODELS["ViT-L/14"].split("/")[-2]
     digest = hashlib.sha256()
     with backbone_path.open("rb") as file:
@@ -99,8 +90,7 @@ def open_backbone(clip_source, backbone_path, device, *, author_precision=False)
             digest.update(chunk)
     if digest.hexdigest() != expected_digest:
         raise ValueError(f"{backbone_path} does not match the author's published {BACKBONE_NAME} weights")
-    load_device = torch.device("cpu") if author_precision else device
-    model, _ = clip.load(str(backbone_path.resolve()), device=load_device)
+    model, _ = clip.load(str(backbone_path.resolve()), device=device)
     visual = model.visual
     if (getattr(visual, "input_resolution", None) != 224
             or getattr(visual, "output_dim", None) != FEATURE_SIZE
@@ -122,21 +112,9 @@ def clip_transform():
     ])
 
 
-def fit_square(image, size):
-    return ImageOps.fit(image, (size, size), method=Image.Resampling.LANCZOS)
-
-
 def reencode_image(image, size, quality):
     # Apply the same aspect-preserving crop and JPEG settings to both classes.
     return encode_jpeg(fit_square(image, size), quality)
-
-
-def encode_jpeg(image, quality):
-    with BytesIO() as buffer:
-        image.save(buffer, format="JPEG", quality=quality, subsampling=0)
-        buffer.seek(0)
-        with Image.open(buffer) as encoded:
-            return encoded.convert("RGB")
 
 
 def extract_patches(image):
@@ -227,7 +205,8 @@ def load_project_head(path):
     if architecture == "clip-local" and checkpoint.get("local_preprocess") != LOCAL_PREPROCESS:
         raise ValueError(f"Project checkpoint has incompatible local preprocessing: {path}")
     head = project_head(architecture, checkpoint.get("image_view", "native"))
-    head.community_fusion = checkpoint.get("community_fusion")
+    if checkpoint.get("community_fusion"):
+        raise ValueError(f"Expected a standalone mixed detector checkpoint: {path}")
     head.load_state_dict(params, strict=True)
     if not all(torch.isfinite(param).all().item() for param in head.parameters()):
         raise ValueError(f"Project checkpoint has non-finite classifier weights: {path}")
